@@ -1,6 +1,7 @@
 import { Sandbox, type FilesystemEvent } from 'e2b'
 
 import { DEFAULT_TEMPLATE, SERVER_PORT, WORKSPACE_DIR_NAME } from './const'
+import { FlooSandbox } from './floo'
 import type {
   ClientOptions,
   WatchHandle,
@@ -10,6 +11,7 @@ import type {
 
 export class ClaudeAgentClient {
   private sandbox?: Sandbox
+  private flooSandbox?: FlooSandbox
   private ws?: WebSocket
   private options: ClientOptions
   private messageHandlers: ((message: WSOutputMessage) => void)[] = []
@@ -23,32 +25,17 @@ export class ClaudeAgentClient {
   }
 
   async start() {
-    const apiKey = this.options.e2bApiKey || process.env.E2B_API_KEY
     const anthropicApiKey =
       this.options.anthropicApiKey || process.env.ANTHROPIC_API_KEY
-
-    if (!apiKey) {
-      throw new Error('E2B_API_KEY is required')
-    }
 
     if (!anthropicApiKey) {
       throw new Error('ANTHROPIC_API_KEY is required')
     }
 
-    if (this.options.debug) {
-      console.log(`🚀 Creating sandbox from ${this.options.template}...`)
-    }
-
-    this.sandbox = await Sandbox.create(this.options.template!, {
-      apiKey,
-      timeoutMs: this.options.timeoutMs,
-    })
-
-    if (this.options.debug) {
-      console.log(`✅ Sandbox created: ${this.sandbox.sandboxId}`)
-    }
-
-    const sandboxHost = this.sandbox.getHost(SERVER_PORT)
+    const sandboxHost =
+      this.options.provider === 'floo'
+        ? await this.startFlooSandbox()
+        : await this.startE2BSandbox()
     const configUrl = `https://${sandboxHost}/config`
     const wsUrl = `wss://${sandboxHost}/ws`
 
@@ -56,20 +43,29 @@ export class ClaudeAgentClient {
       console.log(`📡 Configuring server at ${configUrl}...`)
     }
 
+    // A Floo sandbox's main command starts asynchronously (the E2B
+    // template instead waits for the port during sandbox creation), so
+    // poll until the server answers before configuring it.
+    await this.waitForServer(configUrl)
+
+    const { agents, allowedTools, systemPrompt, model, mcpServers } =
+      this.options
     const configResponse = await fetch(configUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         anthropicApiKey,
-        ...this.options,
+        agents,
+        allowedTools,
+        systemPrompt,
+        model,
+        mcpServers,
       }),
     })
 
     if (!configResponse.ok) {
       const error = await configResponse.text()
-      if (this.sandbox) {
-        await this.sandbox.kill()
-      }
+      await this.killSandbox()
       throw new Error(`Failed to configure server: ${error}`)
     }
 
@@ -105,6 +101,83 @@ export class ClaudeAgentClient {
     })
   }
 
+  private async startE2BSandbox(): Promise<string> {
+    const apiKey = this.options.e2bApiKey || process.env.E2B_API_KEY
+    if (!apiKey) {
+      throw new Error('E2B_API_KEY is required')
+    }
+
+    if (this.options.debug) {
+      console.log(`🚀 Creating sandbox from ${this.options.template}...`)
+    }
+
+    this.sandbox = await Sandbox.create(this.options.template!, {
+      apiKey,
+      timeoutMs: this.options.timeoutMs,
+    })
+
+    if (this.options.debug) {
+      console.log(`✅ Sandbox created: ${this.sandbox.sandboxId}`)
+    }
+
+    return this.sandbox.getHost(SERVER_PORT)
+  }
+
+  private async startFlooSandbox(): Promise<string> {
+    const apiKey =
+      this.options.flooApiKey ||
+      process.env.FLOO_API_KEY ||
+      process.env.FLOO_KEY
+    if (!apiKey) {
+      throw new Error('FLOO_API_KEY is required for the Floo provider')
+    }
+
+    if (this.options.debug) {
+      console.log('🚀 Creating Floo sandbox...')
+    }
+
+    this.flooSandbox = await FlooSandbox.create({
+      apiKey,
+      orgId: this.options.flooOrgId || process.env.FLOO_ORG_ID,
+      appName: this.options.flooAppName,
+      dockerfile: this.options.flooDockerfile,
+      timeoutMs: this.options.timeoutMs,
+      debug: this.options.debug,
+    })
+
+    if (this.options.debug) {
+      console.log(`✅ Sandbox created: ${this.flooSandbox.sandboxId}`)
+    }
+
+    return this.flooSandbox.host
+  }
+
+  private async waitForServer(configUrl: string) {
+    const deadline = Date.now() + 2 * 60 * 1000
+    for (;;) {
+      try {
+        const response = await fetch(configUrl)
+        if (response.ok) return
+      } catch {
+        // Server not up yet.
+      }
+      if (Date.now() > deadline) {
+        await this.killSandbox()
+        throw new Error(`Server did not start at ${configUrl}`)
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000))
+    }
+  }
+
+  private async killSandbox() {
+    if (this.sandbox) {
+      await this.sandbox.kill()
+    }
+    if (this.flooSandbox) {
+      await this.flooSandbox.kill()
+    }
+  }
+
   private handleMessage(message: WSOutputMessage) {
     if (this.options.debug) {
       console.log('📨 Received message:', JSON.stringify(message, null, 2))
@@ -138,6 +211,9 @@ export class ClaudeAgentClient {
   }
 
   async writeFile(path: string, content: string | Blob) {
+    if (this.flooSandbox) {
+      return this.flooSandbox.writeFile(this.resolvePath(path), content)
+    }
     if (!this.sandbox) {
       throw new Error('Sandbox not initialized')
     }
@@ -148,10 +224,16 @@ export class ClaudeAgentClient {
     path: string,
     format: 'text' | 'blob',
   ): Promise<string | Blob> {
+    const resolvedPath = this.resolvePath(path)
+    if (this.flooSandbox) {
+      const data = await this.flooSandbox.readFile(resolvedPath)
+      return format === 'blob'
+        ? new Blob([data as BlobPart])
+        : new TextDecoder().decode(data)
+    }
     if (!this.sandbox) {
       throw new Error('Sandbox not initialized')
     }
-    const resolvedPath = this.resolvePath(path)
     if (format === 'blob') {
       return this.sandbox.files.read(resolvedPath, { format })
     }
@@ -159,6 +241,9 @@ export class ClaudeAgentClient {
   }
 
   async removeFile(path: string) {
+    if (this.flooSandbox) {
+      return this.flooSandbox.removeFile(this.resolvePath(path))
+    }
     if (!this.sandbox) {
       throw new Error('Sandbox not initialized')
     }
@@ -166,6 +251,9 @@ export class ClaudeAgentClient {
   }
 
   async listFiles(path = '.') {
+    if (this.flooSandbox) {
+      return this.flooSandbox.listFiles(this.resolvePath(path))
+    }
     if (!this.sandbox) {
       throw new Error('Sandbox not initialized')
     }
@@ -180,6 +268,11 @@ export class ClaudeAgentClient {
       onExit?: (err?: Error) => void | Promise<void>
     },
   ): Promise<WatchHandle> {
+    if (this.flooSandbox) {
+      throw new Error(
+        'watchDir is not supported on Floo sandboxes yet; poll listFiles instead',
+      )
+    }
     if (!this.sandbox) {
       throw new Error('Sandbox not initialized')
     }
@@ -190,8 +283,6 @@ export class ClaudeAgentClient {
     if (this.ws) {
       this.ws.close()
     }
-    if (this.sandbox) {
-      await this.sandbox.kill()
-    }
+    await this.killSandbox()
   }
 }

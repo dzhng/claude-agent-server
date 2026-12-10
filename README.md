@@ -2,7 +2,7 @@
 
 # Claude Agent SDK WebSocket Server
 
-A WebSocket server that wraps the Claude Agent SDK, allowing real-time bidirectional communication with Claude through WebSockets. Deploy it as an E2B sandbox and connect via the TypeScript client library.
+A WebSocket server that wraps the Claude Agent SDK, allowing real-time bidirectional communication with Claude through WebSockets. Deploy it as an E2B or Floo sandbox and connect via the TypeScript client library.
 
 [Launch tweet / discussion](https://x.com/dzhng/status/1991154972558581889?s=20)
 
@@ -111,6 +111,40 @@ That's it! The client library handles:
 - Message serialization
 - Cleanup and resource management
 
+### Alternative: Run the Server in a Floo Sandbox
+
+[Floo](https://getfloo.com) runs isolated sandboxes for agents, so the same server can run there instead of E2B. There is no template to build first: the client asks Floo to build the sandbox image from a Dockerfile (Bun 1.3, git, this repository, `bun install`, the same recipe as the E2B template) on first use, starts the server as the sandbox's main command, and connects through the public HTTPS tunnel Floo gives the server port.
+
+Set your Floo API key (and `FLOO_ORG_ID` too if it is a personal key rather than an org key):
+
+```bash
+ANTHROPIC_API_KEY=sk-ant-your-api-key-here
+FLOO_API_KEY=your-floo-api-key-here
+```
+
+Then select the provider in the client; everything else is identical:
+
+```typescript
+import { ClaudeAgentClient } from '@dzhng/claude-agent'
+
+const client = new ClaudeAgentClient({
+  provider: 'floo',
+  flooApiKey: process.env.FLOO_API_KEY,
+  anthropicApiKey: process.env.ANTHROPIC_API_KEY,
+  debug: true,
+})
+
+await client.start()
+// ... send messages, writeFile/readFile/listFiles/removeFile as with E2B
+await client.stop()
+```
+
+Notes:
+
+- The first `start()` waits for Floo to build the image; later sandboxes reuse it.
+- To run a forked or modified server, pass your own image recipe with the `flooDockerfile` option (and `flooAppName` to group sandboxes under a different Floo app).
+- `watchDir` is not supported on Floo sandboxes yet; poll `listFiles` instead. The other file methods work the same, with the same `/home/user/agent-workspace` layout.
+
 ## Modifying the Server
 
 If you want to customize the server behavior:
@@ -184,9 +218,19 @@ interface ClientOptions {
   // Required (unless using environment variables)
   anthropicApiKey?: string
 
+  // Sandbox provider: 'e2b' (default) or 'floo'
+  provider?: 'e2b' | 'floo'
+
   // E2B Configuration (optional if using connectionUrl)
   e2bApiKey?: string
   template?: string // E2B template name, defaults to 'claude-agent-server'
+
+  // Floo Configuration (provider: 'floo')
+  flooApiKey?: string // Or FLOO_API_KEY / FLOO_KEY in the environment
+  flooOrgId?: string // Only for personal API keys, or FLOO_ORG_ID
+  flooAppName?: string // Defaults to 'claude-agent-server'
+  flooDockerfile?: string // Custom sandbox image recipe
+
   timeoutMs?: number // Sandbox timeout, defaults to 5 minutes
 
   // Connection Configuration
